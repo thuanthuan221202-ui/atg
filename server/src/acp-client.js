@@ -483,8 +483,13 @@ class AcpClient extends EventEmitter {
 
     if (!recoveredMessages.length && !artifacts.length) return null;
 
-    // Keep latest 20 messages for clean mobile display, latest 10 turns for prompt context
-    const displayMessages = recoveredMessages.slice(-20);
+    // Show only a compact preview (latest 2 messages, max 350 chars each) on mobile UI,
+    // while keeping full recent context in contextPrompt for the AI.
+    const displayMessages = recoveredMessages.slice(-2).map((m) => ({
+      ...m,
+      thought: '',
+      text: m.text && m.text.length > 350 ? m.text.slice(0, 350).trim() + '...' : m.text
+    }));
     const contextTurns = recoveredMessages.slice(-10).map((m) => {
       const prefix = m.role === 'user' ? 'User' : 'Assistant';
       return `${prefix}: ${(m.text || '').slice(0, 1500)}`;
