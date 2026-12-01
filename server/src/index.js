@@ -448,10 +448,10 @@ function compactSnapshotPayload(payload, maxTotalBytes = WS_SAFE_SNAPSHOT_BYTES)
 
 
 
-function broadcast(payload) {
+function broadcast(payload, excludeClient = null) {
   const str = JSON.stringify(payload);
   for (const client of wss.clients) {
-    if (client.readyState === 1) {
+    if (client !== excludeClient && client.readyState === 1) {
       client.send(str);
     }
   }
@@ -459,6 +459,9 @@ function broadcast(payload) {
 
 // Wire ACP events to all connected iOS/Web clients
 acp.on('session_ready', (data) => broadcast(compactSnapshotPayload({ type: 'session_ready', ...data })));
+acp.on('user_message', (data) => {
+  broadcast({ type: 'user_message', sessionId: data.sessionId, message: data.message }, data.originClient || null);
+});
 acp.on('message_chunk', (data) => broadcast({ type: 'message_chunk', ...data }));
 acp.on('tool_call', (data) => broadcast({ type: 'tool_call', ...data, toolCall: compactToolCallForWs(data.toolCall, 20000, 120000) }));
 acp.on('session_meta', (data) => broadcast({ type: 'session_meta', ...data }));
@@ -564,7 +567,7 @@ wss.on('connection', async (ws) => {
         case 'load_session': {
           if (!msg.sessionId) throw new Error('sessionId is required');
           const state = await acp.loadSession(msg.sessionId, msg.cwd);
-          send(compactSnapshotPayload({
+          broadcast(compactSnapshotPayload({
             type: 'session_ready',
             sessionId: state.sessionId,
             cwd: state.cwd,
@@ -575,12 +578,14 @@ wss.on('connection', async (ws) => {
             usage: state.usage,
             isGenerating: state.isGenerating
           }));
+          const sessions = await acp.listSessions().catch(() => []);
+          broadcast({ type: 'sessions_list', sessions });
           break;
         }
 
         case 'prompt': {
           // Run prompt asynchronously so WS loop stays responsive for permission_response / cancel!
-          acp.sendPrompt(msg.sessionId, msg.text || '', msg.images || []).catch((err) => {
+          acp.sendPrompt(msg.sessionId, msg.text || '', msg.images || [], ws).catch((err) => {
             broadcast({ type: 'error', message: err.message });
           });
           break;

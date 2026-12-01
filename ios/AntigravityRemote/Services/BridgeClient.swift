@@ -40,6 +40,11 @@ private struct SessionsListEvent: Decodable {
     let sessions: [SessionSummary]
 }
 
+private struct UserMessageEvent: Decodable {
+    let sessionId: String
+    let message: ChatMessage
+}
+
 private struct MessageChunkEvent: Decodable {
     let sessionId: String
     let role: String
@@ -570,6 +575,12 @@ final class BridgeClient: ObservableObject {
         case "sessions_list":
             guard let ev = try? decoder.decode(SessionsListEvent.self, from: data) else { return }
             sessions = ev.sessions
+
+        case "user_message":
+            guard let ev = try? decoder.decode(UserMessageEvent.self, from: data),
+                  ev.sessionId == activeSessionId else { return }
+            for i in messages.indices { messages[i].streaming = false }
+            messages.append(ev.message)
 
         case "message_chunk":
             guard let ev = try? decoder.decode(MessageChunkEvent.self, from: data),
