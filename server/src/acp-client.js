@@ -354,6 +354,39 @@ class AcpClient extends EventEmitter {
     return '';
   }
 
+  _cleanDesktopText(rawText, isUser = false) {
+    if (!rawText || typeof rawText !== 'string') return '';
+    let s = rawText.trim();
+
+    // Skip pure system/internal messages injected by Antigravity IDE
+    if (/^The following is a <SYSTEM_MESSAGE>/i.test(s) && !/<USER_REQUEST>/i.test(s)) {
+      return '';
+    }
+
+    if (isUser) {
+      const reqMatch = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+      if (reqMatch) {
+        s = reqMatch[1].trim();
+      }
+    }
+
+    // Strip internal XML metadata blocks
+    s = s
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, '')
+      .replace(/<ATTACHED_FILES>[\s\S]*?<\/ATTACHED_FILES>/gi, '')
+      .replace(/The following is a <SYSTEM_MESSAGE>[\s\S]*$/i, '')
+      .replace(/<\/?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>/gi, '');
+
+    // Shorten verbose local file:/// markdown links: [File.cs](file:///d:/.../File.cs) -> `File.cs`
+    s = s.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/gi, '`$1`');
+
+    // Collapse excessive blank lines
+    s = s.replace(/\n{3,}/g, '\n\n').trim();
+    return s;
+  }
+
   _readDesktopTranscript(sessionId) {
     const brainDir = this._findDesktopBrainDir(sessionId);
     if (!brainDir) return null;
@@ -379,14 +412,27 @@ class AcpClient extends EventEmitter {
           const sourceStr = String(entry.source || '').toUpperCase();
           const roleStr = String(entry.role || '').toLowerCase();
 
+          // Ignore internal system/checkpoint/metadata entries
+          if (
+            typeStr.includes('SYSTEM') ||
+            typeStr.includes('CHECKPOINT') ||
+            typeStr.includes('METADATA') ||
+            sourceStr.includes('SYSTEM')
+          ) {
+            continue;
+          }
+
           const isUser =
             roleStr === 'user' ||
             typeStr.includes('USER_INPUT') ||
             typeStr === 'USER' ||
             sourceStr.includes('USER');
 
-          const contentText = this._extractTextField(entry.content || entry.text || entry.user_input || entry.planner_response);
-          const thoughtText = this._extractTextField(entry.thinking || entry.thought);
+          const rawContent = this._extractTextField(entry.content || entry.text || entry.user_input || entry.planner_response);
+          const rawThought = this._extractTextField(entry.thinking || entry.thought);
+
+          const contentText = this._cleanDesktopText(rawContent, isUser);
+          const thoughtText = isUser ? '' : this._cleanDesktopText(rawThought, false);
 
           if (isUser) {
             if (!contentText) continue;
@@ -437,9 +483,9 @@ class AcpClient extends EventEmitter {
 
     if (!recoveredMessages.length && !artifacts.length) return null;
 
-    // Keep latest 30 messages for UI display, latest 12 turns for prompt context
-    const displayMessages = recoveredMessages.slice(-30);
-    const contextTurns = recoveredMessages.slice(-12).map((m) => {
+    // Keep latest 20 messages for clean mobile display, latest 10 turns for prompt context
+    const displayMessages = recoveredMessages.slice(-20);
+    const contextTurns = recoveredMessages.slice(-10).map((m) => {
       const prefix = m.role === 'user' ? 'User' : 'Assistant';
       return `${prefix}: ${(m.text || '').slice(0, 1500)}`;
     });
