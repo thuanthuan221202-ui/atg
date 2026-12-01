@@ -2,6 +2,7 @@ const { spawn } = require('child_process');
 const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const { normalizeWindowsPath } = require('./config');
 
 class AcpClient extends EventEmitter {
@@ -275,6 +276,18 @@ class AcpClient extends EventEmitter {
         description: 'Bật/tắt tự động duyệt mọi lệnh (/auto-approve on | off)'
       });
     }
+    if (!list.some((c) => c && c.name === 'handoff')) {
+      list.push({
+        name: 'handoff',
+        description: 'Xuất ngữ cảnh phiên hiện tại ra .antigravity-handoff.md để mở tiếp trên PC Desktop'
+      });
+    }
+    if (!list.some((c) => c && c.name === 'resume')) {
+      list.push({
+        name: 'resume',
+        description: 'Nạp ngữ cảnh từ .antigravity-handoff.md trong thư mục dự án vào phiên hiện tại'
+      });
+    }
     return list;
   }
 
@@ -303,8 +316,270 @@ class AcpClient extends EventEmitter {
     return this.autoApproveAll;
   }
 
-  _handleLocalCommand(sessionId, state, text) {
-    const match = String(text || '').trim().match(/^(?:\/auto-approve|\/auto)(?:\s+(\S+))?\s*$/i);
+  _findDesktopBrainDir(sessionId) {
+    if (!sessionId) return null;
+    const home = os.homedir();
+    const candidates = [
+      path.join(home, '.gemini', 'antigravity', 'brain', sessionId),
+      path.join(home, '.gemini', 'antigravity-ide', 'brain', sessionId),
+      path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId)
+    ];
+    for (const dir of candidates) {
+      try {
+        if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) return dir;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  _extractTextField(val) {
+    if (typeof val === 'string') return val.trim();
+    if (Array.isArray(val)) {
+      return val
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item.text === 'string') return item.text;
+          if (item && item.content && typeof item.content.text === 'string') return item.content.text;
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+    }
+    if (val && typeof val === 'object') {
+      if (typeof val.text === 'string') return val.text.trim();
+      if (typeof val.response === 'string') return val.response.trim();
+      if (typeof val.message === 'string') return val.message.trim();
+    }
+    return '';
+  }
+
+  _readDesktopTranscript(sessionId) {
+    const brainDir = this._findDesktopBrainDir(sessionId);
+    if (!brainDir) return null;
+
+    const logsDir = path.join(brainDir, '.system_generated', 'logs');
+    const transcriptCandidates = [
+      path.join(logsDir, 'transcript.jsonl'),
+      path.join(logsDir, 'transcript_full.jsonl')
+    ];
+    const transcriptPath = transcriptCandidates.find((p) => {
+      try { return fs.existsSync(p); } catch (_) { return false; }
+    });
+
+    const recoveredMessages = [];
+    if (transcriptPath) {
+      try {
+        const raw = fs.readFileSync(transcriptPath, 'utf8');
+        const lines = raw.split(/\r?\n/).filter((l) => l.trim());
+        for (const line of lines) {
+          let entry;
+          try { entry = JSON.parse(line); } catch (_) { continue; }
+          const typeStr = String(entry.type || '').toUpperCase();
+          const sourceStr = String(entry.source || '').toUpperCase();
+          const roleStr = String(entry.role || '').toLowerCase();
+
+          const isUser =
+            roleStr === 'user' ||
+            typeStr.includes('USER_INPUT') ||
+            typeStr === 'USER' ||
+            sourceStr.includes('USER');
+
+          const contentText = this._extractTextField(entry.content || entry.text || entry.user_input || entry.planner_response);
+          const thoughtText = this._extractTextField(entry.thinking || entry.thought);
+
+          if (isUser) {
+            if (!contentText) continue;
+            recoveredMessages.push({
+              id: `desk_u_${recoveredMessages.length}_${Date.now()}`,
+              role: 'user',
+              text: contentText.slice(0, 6000),
+              thought: '',
+              toolCalls: [],
+              streaming: false,
+              timestamp: entry.created_at ? Date.parse(entry.created_at) || Date.now() : Date.now()
+            });
+          } else if (contentText || thoughtText) {
+            const last = recoveredMessages[recoveredMessages.length - 1];
+            if (last && last.role === 'assistant') {
+              if (thoughtText) last.thought = (last.thought ? last.thought + '\n' : '') + thoughtText.slice(0, 3000);
+              if (contentText) last.text = (last.text ? last.text + '\n\n' : '') + contentText.slice(0, 8000);
+            } else {
+              recoveredMessages.push({
+                id: `desk_a_${recoveredMessages.length}_${Date.now()}`,
+                role: 'assistant',
+                text: contentText.slice(0, 8000),
+                thought: thoughtText.slice(0, 3000),
+                toolCalls: [],
+                streaming: false,
+                timestamp: entry.created_at ? Date.parse(entry.created_at) || Date.now() : Date.now()
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[acp] Failed to parse desktop transcript:', err.message);
+      }
+    }
+
+    const artifacts = [];
+    for (const fname of ['task.md', 'implementation_plan.md', 'walkthrough.md']) {
+      const fpath = path.join(brainDir, fname);
+      try {
+        if (fs.existsSync(fpath)) {
+          const content = fs.readFileSync(fpath, 'utf8').trim();
+          if (content) {
+            artifacts.push(`### ${fname}\n${content.slice(0, 4000)}`);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (!recoveredMessages.length && !artifacts.length) return null;
+
+    // Keep latest 30 messages for UI display, latest 12 turns for prompt context
+    const displayMessages = recoveredMessages.slice(-30);
+    const contextTurns = recoveredMessages.slice(-12).map((m) => {
+      const prefix = m.role === 'user' ? 'User' : 'Assistant';
+      return `${prefix}: ${(m.text || '').slice(0, 1500)}`;
+    });
+
+    const contextParts = [
+      `[NGỮ CẢNH TIẾP NỐI TỪ PHIÊN ANTIGRAVITY DESKTOP (${sessionId})]`,
+      'Dưới đây là lịch sử gần nhất và tài liệu của phiên làm việc trên Antigravity Desktop IDE. Hãy nắm ngữ cảnh này và tiếp tục công việc theo yêu cầu mới bên dưới:'
+    ];
+    if (artifacts.length) {
+      contextParts.push('--- Artifacts ---\n' + artifacts.join('\n\n'));
+    }
+    if (contextTurns.length) {
+      contextParts.push('--- Lịch sử hội thoại gần nhất ---\n' + contextTurns.join('\n\n'));
+    }
+
+    return {
+      messages: displayMessages,
+      contextPrompt: contextParts.join('\n\n').slice(0, 24000),
+      brainDir
+    };
+  }
+
+  _writeHandoffFile(state, note = '') {
+    const cwd = state.cwd || this.defaultCwd;
+    const handoffPath = path.join(cwd, '.antigravity-handoff.md');
+    const recent = (state.messages || []).slice(-20);
+    const lines = [
+      `# Antigravity Session Handoff`,
+      `- **Title:** ${state.title || 'New Chat'}`,
+      `- **Session ID:** ${state.sessionId || ''}`,
+      `- **Workspace:** ${cwd}`,
+      `- **Updated:** ${new Date().toISOString()}`
+    ];
+    if (note) lines.push(`- **Ghi chú:** ${note}`);
+    lines.push('', '## Lịch sử hội thoại gần nhất', '');
+
+    for (const m of recent) {
+      const label = m.role === 'user' ? '### User' : '### Assistant';
+      lines.push(label);
+      if (m.text) lines.push(m.text.slice(0, 4000));
+      if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
+        lines.push('', '**Tool calls:**');
+        for (const tc of m.toolCalls.slice(-10)) {
+          lines.push(`- \`${tc.title || tc.name}\` (${tc.status || 'done'}): ${(tc.inputSummary || '').slice(0, 200)}`);
+        }
+      }
+      lines.push('');
+    }
+
+    fs.writeFileSync(handoffPath, lines.join('\n'), 'utf8');
+    return handoffPath;
+  }
+
+  _handleLocalCommand(sessionId, state, text, originClient = null) {
+    const trimmed = String(text || '').trim();
+    const handoffMatch = trimmed.match(/^\/handoff(?:\s+([\s\S]+))?$/i);
+    const resumeMatch = trimmed.match(/^\/resume\s*$/i);
+
+    if (handoffMatch) {
+      const note = (handoffMatch[1] || '').trim();
+      let replyText;
+      try {
+        const filePath = this._writeHandoffFile(state, note);
+        replyText = `✅ Đã xuất ngữ cảnh phiên hiện tại ra tệp:\n\`${filePath}\`\n\nTrên **Antigravity Desktop IDE**, bạn chỉ cần mở cùng thư mục và nhắn:\n> Đọc \`.antigravity-handoff.md\` và tiếp tục công việc.`;
+      } catch (err) {
+        replyText = `⚠️ Không thể ghi tệp handoff: ${err.message}`;
+      }
+      const now = Date.now();
+      const userMsg = {
+        id: `usr_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        role: 'user',
+        text: trimmed,
+        thought: '',
+        toolCalls: [],
+        imageCount: 0,
+        streaming: false,
+        timestamp: now
+      };
+      state.messages.push(userMsg);
+      state.messages.push({
+        id: `ast_${now + 1}_${Math.random().toString(36).slice(2, 7)}`,
+        role: 'assistant',
+        text: replyText,
+        thought: '',
+        toolCalls: [],
+        streaming: false,
+        timestamp: now + 1
+      });
+      this.activeSessionId = sessionId;
+      this.emit('user_message', { sessionId, message: userMsg, originClient });
+      this.emit('turn_started', { sessionId });
+      this.emit('message_chunk', { sessionId, role: 'assistant', text: replyText });
+      this.emit('turn_finished', { sessionId, stopReason: 'end_turn', usage: state.usage || null });
+      return true;
+    }
+
+    if (resumeMatch) {
+      const handoffPath = path.join(state.cwd || this.defaultCwd, '.antigravity-handoff.md');
+      let replyText;
+      if (fs.existsSync(handoffPath)) {
+        try {
+          const content = fs.readFileSync(handoffPath, 'utf8').trim();
+          state.pendingHandoffContext = `[NGỮ CẢNH NẠP TỪ .antigravity-handoff.md]\n\n${content.slice(0, 24000)}`;
+          replyText = `✅ Đã nạp ngữ cảnh từ \`${handoffPath}\`. Câu lệnh tiếp theo bạn gửi sẽ tự động kèm toàn bộ ngữ cảnh này!`;
+        } catch (err) {
+          replyText = `⚠️ Không thể đọc \`${handoffPath}\`: ${err.message}`;
+        }
+      } else {
+        replyText = `ℹ️ Chưa thấy tệp \`.antigravity-handoff.md\` trong \`${state.cwd || this.defaultCwd}\`. Trên PC Desktop, hãy bảo Antigravity ghi tóm tắt vào tệp này trước rồi chạy \`/resume\`.`;
+      }
+      const now = Date.now();
+      const userMsg = {
+        id: `usr_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        role: 'user',
+        text: trimmed,
+        thought: '',
+        toolCalls: [],
+        imageCount: 0,
+        streaming: false,
+        timestamp: now
+      };
+      state.messages.push(userMsg);
+      state.messages.push({
+        id: `ast_${now + 1}_${Math.random().toString(36).slice(2, 7)}`,
+        role: 'assistant',
+        text: replyText,
+        thought: '',
+        toolCalls: [],
+        streaming: false,
+        timestamp: now + 1
+      });
+      this.activeSessionId = sessionId;
+      this.emit('user_message', { sessionId, message: userMsg, originClient });
+      this.emit('turn_started', { sessionId });
+      this.emit('message_chunk', { sessionId, role: 'assistant', text: replyText });
+      this.emit('turn_finished', { sessionId, stopReason: 'end_turn', usage: state.usage || null });
+      return true;
+    }
+
+    const match = trimmed.match(/^(?:\/auto-approve|\/auto)(?:\s+(\S+))?\s*$/i);
     if (!match) return false;
 
     const arg = (match[1] || 'status').toLowerCase();
@@ -344,6 +619,7 @@ class AcpClient extends EventEmitter {
     });
 
     this.activeSessionId = sessionId;
+    this.emit('user_message', { sessionId, message: state.messages[state.messages.length - 2], originClient });
     this.emit('turn_started', { sessionId });
     this.emit('message_chunk', { sessionId, role: 'assistant', text: replyText });
     this.emit('turn_finished', { sessionId, stopReason: 'end_turn', usage: state.usage || null });
@@ -604,17 +880,32 @@ class AcpClient extends EventEmitter {
     } catch (loadErr) {
       this.loadingSessions.delete(sessionId);
       // Desktop GUI App conversations cannot be resumed directly by agy acp (-32002).
-      // Start a clean ACP session in the exact same workspace folder instead of failing on prompt!
+      // Recover transcript & brain artifacts from disk so the user can view history and continue seamlessly!
       const fresh = await this.newSession(validCwd);
-      fresh.messages.push({
-        id: `sys_${Date.now()}`,
-        role: 'assistant',
-        text: `ℹ️ Cuộc trò chuyện cũ này thuộc cửa sổ **Antigravity Desktop App** nên không thể nối trực tiếp từ \`agy acp\`. Đã tự động mở **phiên mới** tại cùng thư mục \`${fresh.cwd}\` để bạn điều khiển ngay!`,
-        thought: '',
-        toolCalls: [],
-        streaming: false,
-        timestamp: Date.now()
-      });
+      const recovered = this._readDesktopTranscript(sessionId);
+      if (recovered) {
+        fresh.messages.push(...recovered.messages);
+        fresh.pendingHandoffContext = recovered.contextPrompt;
+        fresh.messages.push({
+          id: `sys_${Date.now()}`,
+          role: 'assistant',
+          text: `✅ Đã tự động đọc lịch sử từ **Antigravity Desktop** (${recovered.messages.length} tin nhắn) tại \`${fresh.cwd}\`. Câu lệnh tiếp theo bạn nhắn sẽ tự kèm ngữ cảnh này để làm tiếp đúng mạch!`,
+          thought: '',
+          toolCalls: [],
+          streaming: false,
+          timestamp: Date.now()
+        });
+      } else {
+        fresh.messages.push({
+          id: `sys_${Date.now()}`,
+          role: 'assistant',
+          text: `ℹ️ Cuộc trò chuyện cũ này thuộc cửa sổ **Antigravity Desktop App** nên không thể nối trực tiếp từ \`agy acp\` (và chưa tìm thấy bản sao \`transcript.jsonl\` trên ổ đĩa). Đã mở phiên mới tại cùng thư mục \`${fresh.cwd}\`.`,
+          thought: '',
+          toolCalls: [],
+          streaming: false,
+          timestamp: Date.now()
+        });
+      }
       return fresh;
     } finally {
       this.loadingSessions.delete(sessionId);
@@ -633,7 +924,7 @@ class AcpClient extends EventEmitter {
     return state;
   }
 
-  async sendPrompt(sessionId, text, images = []) {
+  async sendPrompt(sessionId, text, images = [], originClient = null) {
     await this.ensureStarted();
     let sid = sessionId || this.activeSessionId;
     if (!sid) {
@@ -642,15 +933,20 @@ class AcpClient extends EventEmitter {
     }
 
     const state = this._getOrCreateSessionState(sid);
-    if ((!Array.isArray(images) || images.length === 0) && this._handleLocalCommand(sid, state, text)) {
+    if ((!Array.isArray(images) || images.length === 0) && this._handleLocalCommand(sid, state, text, originClient)) {
       return { stopReason: 'end_turn', localCommand: true };
     }
     // Close any prior streaming bubble
     for (const m of state.messages) m.streaming = false;
 
+    const cleanText = text ? text.trim() : '';
     const promptBlocks = [];
-    if (text && text.trim()) {
-      promptBlocks.push({ type: 'text', text: text.trim() });
+    if (state.pendingHandoffContext) {
+      const combined = `${state.pendingHandoffContext}\n\n--- Yêu cầu mới từ người dùng ---\n${cleanText || '(xem ảnh đính kèm)'}`;
+      promptBlocks.push({ type: 'text', text: combined });
+      state.pendingHandoffContext = null;
+    } else if (cleanText) {
+      promptBlocks.push({ type: 'text', text: cleanText });
     }
     if (Array.isArray(images)) {
       for (const img of images) {
@@ -668,19 +964,21 @@ class AcpClient extends EventEmitter {
     }
 
     // Append user turn to local transcript
-    state.messages.push({
+    const userMsg = {
       id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       role: 'user',
-      text: text ? text.trim() : '[Image]',
+      text: cleanText || '[Image]',
       thought: '',
       toolCalls: [],
       imageCount: Array.isArray(images) ? images.length : 0,
       streaming: false,
       timestamp: Date.now()
-    });
+    };
+    state.messages.push(userMsg);
 
     state.isGenerating = true;
     this.activeSessionId = sid;
+    this.emit('user_message', { sessionId: sid, message: userMsg, originClient });
     this.emit('turn_started', { sessionId: sid });
 
     try {

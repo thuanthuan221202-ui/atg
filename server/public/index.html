@@ -360,6 +360,11 @@
           } else if (msg.type === 'sessions_list') {
             state.sessions = msg.sessions || [];
             renderMenu();
+          } else if (msg.type === 'user_message') {
+            if (msg.sessionId !== state.sessionId || !msg.message) return;
+            for (var u = 0; u < state.messages.length; u++) state.messages[u].streaming = false;
+            state.messages.push(msg.message);
+            renderMessages();
           } else if (msg.type === 'message_chunk') {
             if (msg.sessionId !== state.sessionId) return;
             if (msg.role === 'user') return;
