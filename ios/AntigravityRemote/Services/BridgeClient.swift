@@ -183,6 +183,7 @@ final class BridgeClient: ObservableObject {
         request.setValue("Bearer \(profile.token)", forHTTPHeaderField: "Authorization")
 
         let task = urlSession.webSocketTask(with: request)
+        task.maximumMessageSize = 50 * 1024 * 1024
         wsTask = task
         task.resume()
 

@@ -380,6 +380,74 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 25 * 1024 * 1024 });
 
+const WS_SAFE_SNAPSHOT_BYTES = 850 * 1024;
+
+function trimWsString(val, limit) {
+  if (typeof val !== 'string' || val.length <= limit) return val;
+  return val.slice(0, limit) + `\n... [truncated ${val.length - limit} chars]`;
+}
+
+function compactToolCallForWs(tc, inputLimit = 4000, outputLimit = 8000) {
+  if (!tc || typeof tc !== 'object') return tc;
+  const copy = { ...tc };
+  if (typeof copy.input === 'string') copy.input = trimWsString(copy.input, inputLimit);
+  if (typeof copy.outputText === 'string') copy.outputText = trimWsString(copy.outputText, outputLimit);
+  if (typeof copy.output === 'string') copy.output = trimWsString(copy.output, outputLimit);
+  return copy;
+}
+
+function compactMessageForWs(m, textLimit = 20000, thoughtLimit = 8000, inputLimit = 4000, outputLimit = 8000) {
+  if (!m || typeof m !== 'object') return m;
+  return {
+    ...m,
+    text: trimWsString(m.text, textLimit),
+    thought: trimWsString(m.thought, thoughtLimit),
+    toolCalls: Array.isArray(m.toolCalls)
+      ? m.toolCalls.map((tc) => compactToolCallForWs(tc, inputLimit, outputLimit))
+      : m.toolCalls
+  };
+}
+
+function compactMessagesForWs(messages, maxBytes = 700 * 1024) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const kept = [];
+  let total = 2; // []
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    let slim = compactMessageForWs(messages[i]);
+    let size = Buffer.byteLength(JSON.stringify(slim), 'utf8') + 1;
+
+    // If even the newest single message exceeds maxBytes, trim it more aggressively
+    if (kept.length === 0 && total + size > maxBytes) {
+      slim = compactMessageForWs(messages[i], 8000, 2000, 1000, 2000);
+      if (Array.isArray(slim.toolCalls) && slim.toolCalls.length > 20) {
+        slim.toolCalls = slim.toolCalls.slice(-20);
+      }
+      size = Buffer.byteLength(JSON.stringify(slim), 'utf8') + 1;
+    }
+
+    if (kept.length > 0 && total + size > maxBytes) break;
+    kept.push(slim);
+    total += size;
+  }
+
+  return kept.reverse();
+}
+
+function compactSnapshotPayload(payload, maxTotalBytes = WS_SAFE_SNAPSHOT_BYTES) {
+  if (!payload || !Array.isArray(payload.messages)) return payload;
+  const fullSize = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (fullSize <= maxTotalBytes) return payload;
+  const baseBytes = Buffer.byteLength(JSON.stringify({ ...payload, messages: [] }), 'utf8');
+  const msgBudget = Math.max(64 * 1024, maxTotalBytes - baseBytes);
+  return {
+    ...payload,
+    messages: compactMessagesForWs(payload.messages, msgBudget)
+  };
+}
+
+
+
 function broadcast(payload) {
   const str = JSON.stringify(payload);
   for (const client of wss.clients) {
@@ -390,9 +458,9 @@ function broadcast(payload) {
 }
 
 // Wire ACP events to all connected iOS/Web clients
-acp.on('session_ready', (data) => broadcast({ type: 'session_ready', ...data }));
+acp.on('session_ready', (data) => broadcast(compactSnapshotPayload({ type: 'session_ready', ...data })));
 acp.on('message_chunk', (data) => broadcast({ type: 'message_chunk', ...data }));
-acp.on('tool_call', (data) => broadcast({ type: 'tool_call', ...data }));
+acp.on('tool_call', (data) => broadcast({ type: 'tool_call', ...data, toolCall: compactToolCallForWs(data.toolCall, 20000, 120000) }));
 acp.on('session_meta', (data) => broadcast({ type: 'session_meta', ...data }));
 acp.on('permission_request', (data) => broadcast({ type: 'permission_request', ...data }));
 acp.on('permission_resolved', (data) => broadcast({ type: 'permission_resolved', ...data }));
@@ -441,7 +509,7 @@ wss.on('connection', async (ws) => {
     }
 
     const snap = acp.getActiveSnapshot();
-    send({
+    send(compactSnapshotPayload({
       type: 'hello',
       host: os.hostname(),
       defaultCwd: config.defaultCwd,
@@ -450,7 +518,7 @@ wss.on('connection', async (ws) => {
       tier: acp.tierName,
       sessions,
       ...snap
-    });
+    }));
   } catch (err) {
     send({ type: 'error', message: `Failed to initialize Antigravity ACP: ${err.message}` });
   }
@@ -477,7 +545,7 @@ wss.on('connection', async (ws) => {
 
         case 'new_session': {
           const state = await acp.newSession(msg.cwd || config.defaultCwd);
-          broadcast({
+          broadcast(compactSnapshotPayload({
             type: 'session_ready',
             sessionId: state.sessionId,
             cwd: state.cwd,
@@ -487,7 +555,7 @@ wss.on('connection', async (ws) => {
             messages: state.messages,
             usage: state.usage,
             isGenerating: state.isGenerating
-          });
+          }));
           const sessions = await acp.listSessions().catch(() => []);
           broadcast({ type: 'sessions_list', sessions });
           break;
@@ -496,7 +564,7 @@ wss.on('connection', async (ws) => {
         case 'load_session': {
           if (!msg.sessionId) throw new Error('sessionId is required');
           const state = await acp.loadSession(msg.sessionId, msg.cwd);
-          send({
+          send(compactSnapshotPayload({
             type: 'session_ready',
             sessionId: state.sessionId,
             cwd: state.cwd,
@@ -506,7 +574,7 @@ wss.on('connection', async (ws) => {
             messages: state.messages,
             usage: state.usage,
             isGenerating: state.isGenerating
-          });
+          }));
           break;
         }
 
