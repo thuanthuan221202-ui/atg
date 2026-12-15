@@ -16,6 +16,7 @@ struct ChatWorkspaceView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var attachedImages: [AttachedImage] = []
     @State private var attachedFiles: [AttachedFile] = []
+    @State private var isLoadingMedia: Bool = false
     @State private var isUploadingAttachments: Bool = false
     @State private var uploadErrorText: String?
     @FocusState private var isInputFocused: Bool
@@ -413,10 +414,11 @@ struct ChatWorkspaceView: View {
                 }
 
                 ForEach(attachedFiles) { file in
+                    let isVideo = ["mp4", "mov", "m4v", "avi", "mkv", "webm"].contains((file.name as NSString).pathExtension.lowercased())
                     HStack(spacing: 8) {
-                        Image(systemName: "doc.fill")
+                        Image(systemName: isVideo ? "video.fill" : "doc.fill")
                             .font(.title3)
-                            .foregroundColor(AppTheme.cyan)
+                            .foregroundColor(isVideo ? AppTheme.accent : AppTheme.cyan)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(file.name)
                                 .font(.caption.weight(.semibold))
@@ -459,15 +461,23 @@ struct ChatWorkspaceView: View {
             PhotosPicker(
                 selection: $selectedPhotoItems,
                 maxSelectionCount: 4,
-                matching: .images
+                matching: .any(of: [.images, .videos])
             ) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(AppTheme.textSecondary)
-                    .frame(width: 36, height: 36)
-                    .background(AppTheme.card)
-                    .clipShape(Circle())
+                Group {
+                    if isLoadingMedia {
+                        ProgressView()
+                            .tint(AppTheme.textSecondary)
+                    } else {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundColor(AppTheme.textSecondary)
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .background(AppTheme.card)
+                .clipShape(Circle())
             }
+            .disabled(isLoadingMedia || isUploadingAttachments)
 
             Button {
                 showFileImporter = true
@@ -521,10 +531,10 @@ struct ChatWorkspaceView: View {
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(.white)
                         .frame(width: 38, height: 38)
-                        .background(canSend && client.connectionState.isConnected ? AppTheme.accent : AppTheme.border)
+                        .background(canSend && client.connectionState.isConnected && !isLoadingMedia ? AppTheme.accent : AppTheme.border)
                         .clipShape(Circle())
                 }
-                .disabled(!canSend || !client.connectionState.isConnected)
+                .disabled(!canSend || !client.connectionState.isConnected || isLoadingMedia)
             }
         }
         .padding(.horizontal, 12)
@@ -611,20 +621,42 @@ struct ChatWorkspaceView: View {
 
     private func loadSelectedPhotos(_ items: [PhotosPickerItem]) async {
         guard !items.isEmpty else { return }
-        var loaded: [AttachedImage] = []
+        isLoadingMedia = true
+        defer {
+            isLoadingMedia = false
+            selectedPhotoItems = []
+        }
+
+        var loadedImages: [AttachedImage] = []
+        var loadedFiles: [AttachedFile] = []
+
         for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self) {
+            let isVideo = item.supportedContentTypes.contains {
+                $0.conforms(to: .movie) || $0.conforms(to: .video)
+            }
+            if isVideo {
+                do {
+                    if let video = try await item.loadTransferable(type: PickedVideoFile.self) {
+                        loadedFiles.append(video.toAttachedFile())
+                    } else {
+                        uploadErrorText = "Không thể đọc video đã chọn."
+                    }
+                } catch {
+                    uploadErrorText = "Không thể đọc video: \(error.localizedDescription)"
+                }
+            } else if let data = try? await item.loadTransferable(type: Data.self) {
                 // Compress large iPhone 13 Pro photos so WS upload stays snappy
                 if let uiImage = UIImage(data: data),
                    let jpeg = compressImage(uiImage, maxDimension: 1600, quality: 0.78) {
-                    loaded.append(AttachedImage(data: jpeg, mimeType: "image/jpeg"))
+                    loadedImages.append(AttachedImage(data: jpeg, mimeType: "image/jpeg"))
                 } else {
-                    loaded.append(AttachedImage(data: data, mimeType: "image/jpeg"))
+                    loadedImages.append(AttachedImage(data: data, mimeType: "image/jpeg"))
                 }
             }
         }
-        attachedImages.append(contentsOf: loaded)
-        selectedPhotoItems = []
+
+        attachedImages.append(contentsOf: loadedImages)
+        attachedFiles.append(contentsOf: loadedFiles)
     }
 
     private func compressImage(_ image: UIImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {

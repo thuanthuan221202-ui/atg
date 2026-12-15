@@ -1,4 +1,6 @@
 import Foundation
+import CoreTransferable
+import UniformTypeIdentifiers
 
 struct ServerProfile: Identifiable, Codable, Equatable {
     var id: UUID
@@ -279,6 +281,35 @@ enum LocalFileStaging {
         let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         return AttachedFile(localURL: dest, name: filename, size: size)
+    }
+}
+
+struct PickedVideoFile: Transferable {
+    let url: URL
+    let name: String
+    let size: Int64
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let rawName = received.file.lastPathComponent
+            let ext = (rawName as NSString).pathExtension
+            let filename = rawName.isEmpty ? "video.mp4" : (ext.isEmpty ? "\(rawName).mp4" : rawName)
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("agyr_upload_\(UUID().uuidString)_\(filename)")
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            return PickedVideoFile(url: dest, name: filename, size: size)
+        }
+    }
+
+    func toAttachedFile() -> AttachedFile {
+        AttachedFile(localURL: url, name: name, size: size)
     }
 }
 
