@@ -203,13 +203,16 @@ struct FileBrowserView: View {
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $showUploadImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                Task { await handleUploadSelection(result) }
-            }
+            .background(
+                DocumentPickerPresenter(
+                    isPresented: $showUploadImporter,
+                    contentTypes: [.item],
+                    allowsMultipleSelection: true
+                ) { result in
+                    Task { await handleUploadSelection(result) }
+                }
+                .frame(width: 0, height: 0)
+            )
             .onChange(of: sortMode) { _ in
                 Task { await load(path: currentPath.isEmpty ? initialPath : currentPath) }
             }

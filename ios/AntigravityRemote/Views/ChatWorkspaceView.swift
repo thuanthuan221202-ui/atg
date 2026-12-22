@@ -161,13 +161,16 @@ struct ChatWorkspaceView: View {
             .onChange(of: selectedPhotoItems) { items in
                 Task { await loadSelectedPhotos(items) }
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                handlePickedFiles(result)
-            }
+            .background(
+                DocumentPickerPresenter(
+                    isPresented: $showFileImporter,
+                    contentTypes: [.item],
+                    allowsMultipleSelection: true
+                ) { result in
+                    handlePickedFiles(result)
+                }
+                .frame(width: 0, height: 0)
+            )
             .alert(
                 "Lỗi tải tệp lên PC",
                 isPresented: Binding(
@@ -605,17 +608,32 @@ struct ChatWorkspaceView: View {
     private func handlePickedFiles(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let err):
-            uploadErrorText = err.localizedDescription
+            let message = err.localizedDescription
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                uploadErrorText = message
+            }
         case .success(let urls):
+            guard !urls.isEmpty else { return }
             var staged: [AttachedFile] = []
+            var firstError: String?
             for url in urls {
                 do {
                     staged.append(try LocalFileStaging.copyToTemp(from: url))
                 } catch {
-                    uploadErrorText = "Không thể đọc tệp \(url.lastPathComponent): \(error.localizedDescription)"
+                    if firstError == nil {
+                        firstError = "Không thể đọc tệp \(url.lastPathComponent): \(error.localizedDescription)"
+                    }
                 }
             }
-            attachedFiles.append(contentsOf: staged)
+            if !staged.isEmpty {
+                attachedFiles.append(contentsOf: staged)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            if let errMsg = firstError {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    uploadErrorText = errMsg
+                }
+            }
         }
     }
 

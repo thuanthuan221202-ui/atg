@@ -277,7 +277,32 @@ enum LocalFileStaging {
         if FileManager.default.fileExists(atPath: dest.path) {
             try FileManager.default.removeItem(at: dest)
         }
-        try FileManager.default.copyItem(at: url, to: dest)
+
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            // Fallback via NSFileCoordinator for iCloud / third-party File Provider items
+            var coordError: NSError?
+            var copyError: Error?
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { readURL in
+                do {
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try FileManager.default.removeItem(at: dest)
+                    }
+                    try FileManager.default.copyItem(at: readURL, to: dest)
+                } catch let innerErr {
+                    copyError = innerErr
+                }
+            }
+            if let copyError = copyError {
+                throw copyError
+            }
+            if let coordError = coordError {
+                throw coordError
+            }
+        }
+
         let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         return AttachedFile(localURL: dest, name: filename, size: size)
